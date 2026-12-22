@@ -328,20 +328,40 @@ window.collectState = () => [...document.querySelectorAll('.ed.edited, .ed.delet
   isNew: ed.classList.contains('new'), style: ed.classList.contains('new') ? ed.getAttribute('style') : '',
   bbox: ed.dataset.bbox || '',
 }));
+// A saved file carries its edits as HTML, and anyone can write such a file. So the HTML is read in
+// an inert document and only the few tags the editor itself makes are rebuilt, with nothing but a
+// plain style: no scripts, no event handlers, nothing that loads from anywhere.
+const TAGS = new Set(['P', 'DIV', 'SPAN', 'BR', 'B', 'STRONG', 'I', 'EM', 'U']);
+const safeStyle = s => /url|image|@|\\|\/\*/i.test(s || '') ? '' : String(s || '');
+function setSafe(ed, html) {
+  const copy = (from, to) => {
+    for (const n of from.childNodes) {
+      if (n.nodeType === 3) to.append(n.data);
+      if (n.nodeType !== 1 || /^(script|style|template|svg|math)$/i.test(n.tagName)) continue;
+      if (!TAGS.has(n.tagName)) { copy(n, to); continue; }
+      const e = document.createElement(n.tagName), st = safeStyle(n.getAttribute('style'));
+      if (st) e.setAttribute('style', st);
+      copy(n, e);
+      to.append(e);
+    }
+  };
+  ed.replaceChildren();
+  copy(new DOMParser().parseFromString(String(html ?? ''), 'text/html').body, ed);
+}
 window.restoreState = items => document.fonts.ready.then(() => {
   for (const it of items || []) {
     if (it.isNew) {
       const ed = document.createElement('div');
       ed.className = 'ed new on edited'; ed.dataset.b = it.b; ed.spellcheck = false;
-      ed.setAttribute('style', it.style); ed.innerHTML = it.html;
+      ed.setAttribute('style', safeStyle(it.style)); setSafe(ed, it.html);
       document.getElementById('pg').appendChild(ed); wire(ed); ed.dataset.orig = ed.innerHTML;
       continue;
     }
-    const ed = document.querySelector(`.ed[data-b="${it.b}"]`);
+    const ed = document.querySelector(`.ed[data-b="${CSS.escape(it.b)}"]`);
     if (!ed || (it.bbox && ed.dataset.bbox !== it.bbox)) continue;  // page layout changed: skip
     if (it.deleted) { setDeleted(ed, true); continue; }
     activate(ed, false);          // remembers the original text, hides the exact glyphs
-    ed.innerHTML = it.html;
+    setSafe(ed, it.html);
     ed.classList.add('edited');
     checkOverflow(ed);
   }

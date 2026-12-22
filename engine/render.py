@@ -87,25 +87,38 @@ def _name_unicode(name):
     return u
 
 
+MAX_CMAP = 4 << 20
+MAX_CODES = 0x20000
+
+
+def _between(data, start, end):
+    """The text of every start...end block. A regex here takes forever on many unclosed starts."""
+    for part in data.split(start)[1:]:
+        block, found, _ = part.partition(end)
+        if found:
+            yield block
+
+
 def _tounicode(doc, xref):
     """code -> text from the font's /ToUnicode CMap."""
     kind, val = doc.xref_get_key(xref, "ToUnicode")
     if kind != "xref":
         return {}
-    data = doc.xref_stream(int(val.split()[0])).decode("latin1")
+    # A real map is far smaller. The limits keep a crafted PDF from filling memory with one.
+    data = doc.xref_stream(int(val.split()[0]))[:MAX_CMAP].decode("latin1")
     u16 = lambda h: bytes.fromhex(h).decode("utf-16-be", "ignore")
     m = {}
-    for block in re.findall(r"beginbfchar(.*?)endbfchar", data, re.S):
+    for block in _between(data, "beginbfchar", "endbfchar"):
         for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
             m[int(src, 16)] = u16(dst)
-    for block in re.findall(r"beginbfrange(.*?)endbfrange", data, re.S):
+    for block in _between(data, "beginbfrange", "endbfrange"):
         for a, b, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(\[[^\]]*\]|<[0-9A-Fa-f]+>)", block):
             a, b = int(a, 16), int(b, 16)
             if dst.startswith("["):
                 for i, h in enumerate(re.findall(r"<([0-9A-Fa-f]+)>", dst)):
                     m[a + i] = u16(h)
             elif len(first := u16(dst[1:-1])) == 1:
-                for i in range(b - a + 1):
+                for i in range(min(b - a + 1, 0x110000 - ord(first), MAX_CODES - len(m))):
                     m[a + i] = chr(ord(first) + i)
     return m
 
@@ -445,14 +458,16 @@ def _images(doc, page, st):
 
 TR = re.compile(rb"\b[0-7]\s+Tr\b")
 BT = re.compile(rb"\bBT\b")
-_textless = {}
+MAX_PIXELS = 40_000_000  # an A2 page at the usual 192 dpi; bigger pages get a coarser background
 
 
 def _textless_page(doc, pno):
     """The page from a copy of the PDF where every text object draws invisibly (render mode 3)."""
-    if id(doc) not in _textless:
-        _textless[id(doc)] = (pymupdf.open("pdf", doc.tobytes()), set())
-    copy, done = _textless[id(doc)]
+    # Kept on the document, so it goes away with it. (A table keyed by id(doc) kept every PDF in
+    # memory for good, and Python reuses ids: a new PDF could get a closed one's pictures.)
+    if not hasattr(doc, "lino_textless"):
+        doc.lino_textless = (pymupdf.open("pdf", doc.tobytes()), set())
+    copy, done = doc.lino_textless
     p = copy[pno]
     _, forms = page_resources(copy, p)
     for x in set(p.get_contents()) | forms:
@@ -465,26 +480,26 @@ def _textless_page(doc, pno):
 def _raster_background(doc, pno, dpi):
     """Everything except text, flattened to one image: shadings, patterns, clips, blends all come
     along for free. Text goes on top as real, selectable text."""
-    pix = _textless_page(doc, pno).get_pixmap(dpi=dpi)
     r = doc[pno].rect
+    dpi = max(1, min(dpi, int(72 * math.sqrt(MAX_PIXELS / max(r.width * r.height, 1)))))
+    pix = _textless_page(doc, pno).get_pixmap(dpi=dpi)
     jpg = base64.b64encode(pix.tobytes("jpg", jpg_quality=88)).decode()
     return (f'<image x="0" y="0" width="{r.width}" height="{r.height}" preserveAspectRatio="none" '
             f'href="data:image/jpeg;base64,{jpg}"/>')
 
 
-_webfonts = {}
-
-
 def _cached_webfont(doc, fx, sw, shift):
-    key = (id(doc), fx, sw, shift)
-    if key not in _webfonts:
+    if not hasattr(doc, "lino_webfonts"):
+        doc.lino_webfonts = {}  # on the document for the same reason as lino_textless
+    fonts, key = doc.lino_webfonts, (fx, sw, shift)
+    if key not in fonts:
         try:
-            _webfonts[key] = to_webfont(doc, fx, sw, shift)
-        except Exception as e:  # remember failures too; they won't change
-            _webfonts[key] = e
-    if isinstance(_webfonts[key], Exception):
-        raise _webfonts[key]
-    return _webfonts[key]
+            fonts[key] = to_webfont(doc, fx, sw, shift)
+        except Exception as e:  # remember failures too (as text: the exception itself holds the document)
+            fonts[key] = f"{type(e).__name__}: {e}"
+    if isinstance(fonts[key], str):
+        raise ValueError(fonts[key])
+    return fonts[key]
 
 
 def _spread_ligatures(spans):
@@ -529,12 +544,14 @@ def _cid_widths(doc, font_xref):
         first = int(float(toks[i]))
         if i + 1 < len(toks) and toks[i + 1] == "[":
             j, c = i + 2, first
-            while toks[j] != "]":
+            while j < len(toks) and toks[j] != "]":
                 widths[c] = float(toks[j]); c += 1; j += 1
             i = j + 1
         else:
+            if i + 2 >= len(toks):
+                break
             last, wv = int(float(toks[i + 1])), float(toks[i + 2])
-            for c in range(first, last + 1):
+            for c in range(max(first, 0), min(last, 0xFFFF) + 1):  # CIDs are 16-bit
                 widths[c] = wv
             i += 3
     return widths, dw

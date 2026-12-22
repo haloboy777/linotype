@@ -253,7 +253,7 @@ func parsePlacement(q url.Values) (Placement, error) {
 			return def, nil
 		}
 		v, err := strconv.ParseFloat(q.Get(k), 64)
-		if err != nil || v < 0 || v > 20000 {
+		if err != nil || !(v >= 0 && v <= 20000) { // written so that NaN fails too
 			return 0, fmt.Errorf("%s must be a position in points", k)
 		}
 		return v, nil

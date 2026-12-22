@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	pdflib "github.com/digitorus/pdf"
 	"github.com/digitorus/pdfsign"
 	"github.com/digitorus/pdfsign/revocation"
 )
@@ -45,12 +46,15 @@ type PageInfo struct {
 
 // Inspect returns the page count and the geometry of one page (1-based).
 func Inspect(pdf []byte, page int) (int, PageInfo, error) {
-	doc, err := pdfsign.Open(bytes.NewReader(pdf), int64(len(pdf)))
+	// The plain reader, not pdfsign.Open: that one already goes through /Count pages, which can be a lie.
+	rdr, err := pdflib.NewReader(bytes.NewReader(pdf), int64(len(pdf)))
 	if err != nil {
 		return 0, PageInfo{}, err
 	}
-	rdr := doc.Reader()
-	count := rdr.NumPage()
+	count, err := countPages(rdr.Trailer().Key("Root").Key("Pages"))
+	if err != nil {
+		return 0, PageInfo{}, err
+	}
 	if page < 1 || page > count {
 		return count, PageInfo{}, fmt.Errorf("page %d doesn't exist: the PDF has %d", page, count)
 	}

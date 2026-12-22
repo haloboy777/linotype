@@ -27,6 +27,7 @@ import tarfile
 import threading
 import time
 import webbrowser
+from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -53,6 +54,25 @@ if SERVER and os.path.exists(SHAPED_FONT):
     render.EXTRA_CSS = "@font-face{font-family:'Linotype Devanagari';src:url(/fonts/devanagari.ttf)}"
 
 sessions = {}
+failed_logins = defaultdict(deque)  # visitor's address -> times of recent wrong passwords
+login_lock = threading.Lock()
+MAX_STATE = 20 * 1024 * 1024  # largest record of saved edits read back from a PDF
+
+
+def same(a, b):
+    """Constant-time compare that also takes non-ASCII text (hmac refuses it as str)."""
+    return hmac.compare_digest(a.encode(errors="replace"), b.encode(errors="replace"))
+
+
+def attachment(doc, name, limit):
+    """A file embedded in the PDF, refused when it says it unpacks to more than limit."""
+    if doc.embfile_info(name).get("size", 0) > limit:
+        raise ValueError(f"{name} is too large")
+    data = doc.embfile_get(name)
+    if len(data) > limit:
+        raise ValueError(f"{name} is too large")
+    return data
+
 # Full font files the user added, by PDF font name: {name: (kind, bytes, codepoints, id, filename)}.
 # Local mode: shared by every open PDF while the app runs. Server mode: per document (see
 # Session.user_fonts), so one visitor's fonts never touch another's files. Never written to disk.
@@ -116,8 +136,8 @@ class Session:
         # edits restored as live boxes, instead of editing the edited result
         if not self.doc.needs_pass and ORIGINAL in self.doc.embfile_names() and STATE in self.doc.embfile_names():
             try:
-                original = self.doc.embfile_get(ORIGINAL)
-                state = json.loads(self.doc.embfile_get(STATE))
+                original = attachment(self.doc, ORIGINAL, MAX_UPLOAD)
+                state = json.loads(attachment(self.doc, STATE, MAX_STATE))
                 self.doc = pymupdf.open("pdf", original)
                 self.data, self.restore, self.has_original = original, state.get("pages", []), True
             except Exception:
@@ -217,6 +237,8 @@ def reveal_file(path):
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 120  # a client that stops sending must not hold a thread for good
+
     def log_message(self, *a):
         pass
 
@@ -248,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         for part in self.headers.get("Cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "linotype" and hmac.compare_digest(v, COOKIE):
+            if k == "linotype" and same(v, COOKIE):
                 return True
         return False
 
@@ -256,10 +278,46 @@ class Handler(BaseHTTPRequestHandler):
         self.send(json.dumps(obj), "application/json", code)
 
     def body(self):
-        n = int(self.headers.get("Content-Length", 0))
-        if n > MAX_UPLOAD:
+        return self.rfile.read(self.length(MAX_UPLOAD))
+
+    def length(self, limit):
+        n = self.headers.get("Content-Length") or "0"
+        if not (n.isascii() and n.isdigit()):  # -1 would read until the client hangs up
+            raise ValueError("bad Content-Length")
+        if int(n) > limit:
             raise ValueError("file too large")
-        return self.rfile.read(n)
+        return int(n)
+
+    def ip(self):
+        return self.headers.get("CF-Connecting-IP") or self.headers.get("X-Real-IP") or self.client_address[0]
+
+    def login(self):
+        try:
+            form = parse_qs(self.rfile.read(self.length(4096)).decode(errors="replace"))
+        except ValueError:
+            return self.send(login_page("That password isn't right."), code=400)
+        now, ip = time.time(), self.ip()
+        with login_lock:
+            if len(failed_logins) > 2000:  # forget addresses with no recent tries
+                for k in [k for k, v in failed_logins.items() if not v or now - v[-1] > 600]:
+                    del failed_logins[k]
+            tries = failed_logins[ip]
+            while tries and now - tries[0] > 600:
+                tries.popleft()
+            blocked = len(tries) >= 10
+            if not blocked:
+                tries.append(now)  # counted before checking, so many at once can't slip past
+        if blocked:
+            return self.send(login_page("Too many tries. Wait ten minutes."), code=429)
+        if PASSWORD and same(form.get("password", [""])[0], PASSWORD):
+            with login_lock:
+                failed_logins.pop(ip, None)
+            # Secure when the proxy says the visitor came over HTTPS (always, in production)
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            return self.redirect("/", [("Set-Cookie", f"linotype={COOKIE}; Path=/; Max-Age=2592000; "
+                                                      f"HttpOnly; SameSite=Lax{secure}")])
+        time.sleep(1)  # slow down guessing
+        return self.send(login_page("That password isn't right."), code=401)
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -311,14 +369,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         if path == "/login":
-            form = parse_qs(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)).decode())
-            if PASSWORD and hmac.compare_digest(form.get("password", [""])[0], PASSWORD):
-                # Secure when the proxy says the visitor came over HTTPS (always, in production)
-                secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
-                return self.redirect("/", [("Set-Cookie", f"linotype={COOKIE}; Path=/; Max-Age=2592000; "
-                                                          f"HttpOnly; SameSite=Lax{secure}")])
-            time.sleep(1)  # slow down guessing
-            return self.send(login_page("That password isn't right."), code=401)
+            return self.login()
         if not self.authed():
             return self.json({"error": "Please sign in again."}, 401)
         try:
